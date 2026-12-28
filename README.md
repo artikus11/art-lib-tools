@@ -2,9 +2,9 @@
 
 Набор переиспользуемых PHP-хелперов и утилит для разработки под WordPress и WooCommerce.
 
-Пакет: `art/lib-tools` **1.7.0** (MIT). Неймспейс: `Art\LibTools\`.
+Пакет: `art/lib-tools` **2.0.0** (MIT). Неймспейс: `Art\LibTools\`.
 
-Требования: PHP 8.0+, WordPress 5.5+. Это библиотека, не плагин: хуки регистрируются только после явного вызова
+Требования: PHP 8.3+, WordPress 5.5+. Это библиотека, не плагин: хуки регистрируются только после явного вызова
 `boot()`.
 
 ---
@@ -44,7 +44,7 @@ art-lib-tools/
 │   ├── Text/
 │   │   └── TitleNormalizer.php # Нормализация заголовков: единый источник контракта title_hash
 │   └── WordPress/
-│       ├── CatalogLock.php          # Каталожный мьютекс фоновых полных проходов записи каталога (acquire/touch/release/status)
+│       ├── CatalogLock.php          # Каталожный lease-лок с fencing-токеном (try_acquire/renew/assert/release/status)
 │       ├── LocalPlugins/
 │       │   └── PluginUpdateDisabler.php  # Отключение проверок обновлений для локальных/самописных плагинов
 │       └── WooCommerce/
@@ -208,37 +208,71 @@ $logs_deleted = $pruner->sweep_logs( StorePruner::DEFAULT_CHUNK, DAY_IN_SECONDS 
 
 #### `CatalogLock`
 
-Каталожный мьютекс: одна строка (`id=1`) в общей таблице `wp_skl__lock_catalog`. Защищает фоновые полные проходы
-записи каталога (`wp_posts`/`wp_postmeta`) от параллельной работы (skl-title-uniq apply, skl-dedup-scan scan+purge).
-Лок advisory — защищает только тех, кто вызывает `acquire`. Лок держится активной работой (`touch` на каждый батч)
-и сам освобождается в паузах: истёкший чужой лок «воруется» следующим `acquire` (краш-безопасность).
+Каталожный lease-лок: одна строка (`id=1`) в общей таблице `wp_skl__lock_catalog`. Защищает фоновые полные
+проходы записи каталога (`wp_posts`/`wp_postmeta`) от параллельной работы (skl-title-uniq apply,
+skl-dedup-scan scan+purge, skl-title-registry и skl-product-feed backfill). Лок advisory — защищает только тех,
+кто вызывает `CatalogLock`; MySQL `GET_LOCK()` не используется (привязан к соединению, не имеет TTL и
+наблюдаемого состояния).
+
+Владение определяется парой `(holder, token)` — fencing-токеном Action Scheduler-действия. Реентрантности по
+`holder` нет: тот же `holder` с другим токеном получает `busy`; идемпотентный повтор того же `(holder, token)`
+допустим. TTL lease по умолчанию — 600 с, минимум — 30 с. Порядок порогов контура:
+`action_budget 240 < AS timeout ~300 < watchdog stale 450 < lease TTL 600`.
 
 ```php
 use Art\LibTools\WordPress\CatalogLock;
 
 $lock = new CatalogLock();
 
-// Захват. null при успехе, иначе status() (кто держит лок).
-$busy = $lock->acquire( 'skl-title-uniq', 'scan_42', 3600 );
+// Захват lease: статус acquired / busy / error (ошибка БД/DDL — fail-closed).
+$holder = 'skl-title-uniq';
+$token  = $lock->generate_token();
+$result = $lock->try_acquire( $holder, 'scan_42', CatalogLock::DEFAULT_TTL, $token );
 
-if ( null !== $busy ) {
-    // Каталог занят: $busy['holder'], $busy['expires_in'].
+if ( 'error' === $result['status'] ) {
+    // Ошибка БД/миграции: не писать, отложить с backoff (ERROR-лог CatalogLock.acquire_error).
+} elseif ( 'busy' === $result['status'] ) {
+    // Каталог занят: $result['busy']['holder'], ['expires_in'], ['legacy'].
+} else {
+    // Продлить lease в начале AS-действия и на длинных циклах.
+    $lock->renew( $holder, $token, 600 );
+
+    // Проверить владение перед записью каталога.
+    if ( $lock->assert( $token ) ) {
+        // ... запись ...
+    }
+
+    // Освободить только своим токеном (идемпотентно).
+    $lock->release( $holder, $token );
 }
 
-// Продлить лок в конце батча.
-$ok = $lock->touch( 'skl-title-uniq', 3600 );
+// Watchdog/stop/recovery: снять лок только по сохранённому токену упавшей операции.
+$lock->release_if_token( $saved_token );
 
-// Освободить на завершении/остановке/ошибке (идемпотентно).
-$lock->release( 'skl-title-uniq' );
+// Явное административное снятие (только из UI/CLI под capability+nonce).
+$lock->force_release( 'manual admin' );
 
-// Текущее состояние: ['holder','note','started_at','locked_until','expires_in'] или null.
+// Текущее состояние: holder, note, started_at, locked_until, expires_in, token, legacy
+// (legacy=true — активный лок старого vendor 1.x с token='') или null.
 $status = $lock->status();
 ```
 
-Таблица создаётся автоматически из `acquire` (через `ensure_schema`, `CREATE TABLE IF NOT EXISTS`). Ленивая миграция
-ADR-0004: при первом `ensure_schema` легаси-таблица `skl_catalog_lock` переименовывается в `skl__lock_catalog`
-(только если старое имя существует, а нового нет; проверка — раз на процесс). Суффикс таблицы переопределяется
-в тестах вторым аргументом конструктора — для него ренейминг не выполняется.
+Совместимая обёртка `acquire( $holder, $note, $ttl, $token )` возвращает `null` только при успехе, при `busy` —
+массив `status()`, при ошибке БД/DDL — массив с ключом `error` (никогда не `null`); токен последнего успешного
+`acquire()` доступен через `last_token()`.
+
+Таблица создаётся автоматически из `try_acquire`/`acquire` (через `ensure_schema`, `CREATE TABLE IF NOT EXISTS`).
+Схема версионируется опцией `art_lib_tools_catalog_lock_schema = 2`: существующая таблица без колонки
+`token VARCHAR(64) NOT NULL DEFAULT ''` получает идемпотентный `ALTER TABLE` (однократно, с проверкой
+`SHOW COLUMNS`). Ошибка CREATE/ALTER возвращает `status='error'` и не считается захватом.
+
+Совместимость при пошаговой раскатке (ADR-0015 §2): строка с `token=''` и неистёкшим `locked_until` — активный
+legacy-лок 1.x, новый `try_acquire` возвращает `busy` до истечения TTL (или до явного `force_release()`);
+`status()` помечает такую строку `legacy: true`. `renew`/`assert`/`release` требуют непустой токен.
+
+Ленивая миграция ADR-0004: при первом `ensure_schema` легаси-таблица `skl_catalog_lock` переименовывается в
+`skl__lock_catalog` (только если старое имя существует, а нового нет; проверка — раз на процесс). Суффикс
+таблицы переопределяется в тестах вторым аргументом конструктора — для него ренейминг не выполняется.
 
 ---
 
@@ -305,6 +339,20 @@ $hpos->boot();
 ---
 
 ## Changelog
+
+### 2.0.0 — 2026-12-28
+
+- **Breaking:** `WordPress\CatalogLock` — lease с fencing-токеном (ADR-0010):
+  - схема `wp_skl__lock_catalog` дополнена `token VARCHAR(64) NOT NULL DEFAULT ''`, версионная идемпотентная
+    миграция `ALTER TABLE` (опция `art_lib_tools_catalog_lock_schema = 2`);
+  - новый API: `generate_token()`, `try_acquire()` (`acquired`/`busy`/`error`, fail-closed при ошибке БД/DDL),
+    `acquire()` (BC-обёртка), `last_token()`, `renew()`, `assert()`, `release(holder, token)`,
+    `release_if_token()`, `force_release()`, `status()` с `token`/`expires_in`/`legacy`; `touch()` и
+    `release(holder)` удалены; TTL по умолчанию 600 с (минимум 30 с);
+  - реентрантность по `holder` удалена (тот же `holder` с другим токеном — `busy`);
+  - legacy-совместимость (ADR-0015 §2): строка с `token=''` и активным `locked_until` — занятый лок 1.x
+    (`busy` до истечения TTL, `status()['legacy'] = true`, WARN `catalog_lock_legacy_busy`).
+- `tests/WordPress/CatalogLockTest.php` переписан под новый API (миграция, fencing, ошибки БД/DDL, legacy).
 
 ### 1.8.0 — 2026-12-11
 
