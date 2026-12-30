@@ -43,8 +43,13 @@ art-lib-tools/
 │   │   └── UrlNormalizer.php   # Нормализация URL с внутренним кэшированием
 │   ├── Text/
 │   │   └── TitleNormalizer.php # Нормализация заголовков: единый источник контракта title_hash
+│   ├── ContourRole.php          # Роль сайта в контуре: SKL_CONTOUR_ROLE / опция (ADR-0016 §1)
+│   ├── ContourStatus.php        # Единые коды состояний/причин контура (ADR-0016 §11)
+│   ├── ContourRetryPolicy.php   # Единая политика ретраев/таймаутов контура (ADR-0016 §13)
+│   ├── ContourMaintenance.php   # Maintenance-режим донора: флаг/TTL/heartbeat (ADR-0016 §10)
 │   └── WordPress/
 │       ├── CatalogLock.php          # Каталожный lease-лок с fencing-токеном (try_acquire/renew/assert/release/status)
+│       ├── ProductOpLock.php        # Per-product lease-лок с fencing-токеном (ADR-0016 §7)
 │       ├── LocalPlugins/
 │       │   └── PluginUpdateDisabler.php  # Отключение проверок обновлений для локальных/самописных плагинов
 │       └── WooCommerce/
@@ -276,6 +281,74 @@ legacy-лок 1.x, новый `try_acquire` возвращает `busy` до и�
 
 ---
 
+#### `ProductOpLock`
+
+Per-product lease-лок с fencing-токеном (ADR-0016 §7): сериализует точечные мутации товара между
+плагинами контура (merge/restore/sweep/feed create/apply-update/приём апдейтов на доноре). Таблица
+`wp_skl__lock_product` (`product_id` PK); TTL по умолчанию 120 с; занятый лок → `deferred` с backoff
+(не ошибка товара, attempts не растут). Порядок захвата: `CatalogLock` (полные проходы) →
+`ProductOpLock` (точечные операции) → запись; при двух товарах (victim+survivor) — захват по
+возрастанию `product_id`.
+
+```php
+use Art\LibTools\WordPress\ProductOpLock;
+
+$lock = new ProductOpLock();
+
+$result = $lock->try_acquire( $product_id, 'skl-product-update', 'apply-update' );
+
+if ( ! $result['acquired'] ) {
+    // busy → deferred с backoff: $result['busy']['holder'/'note'/'expires_in']
+    return;
+}
+
+$token = $result['token'];
+
+try {
+    // мутация товара; для долгих чанков — $lock->renew( $product_id, 'skl-product-update', $token );
+} finally {
+    $lock->release( $product_id, 'skl-product-update', $token );
+}
+
+// Watchdog/stop: снять все локи токена (victim+survivor)
+$lock->release_if_token( $token );
+
+// Сводка для health-сводки: ['locked' => N, 'holders' => [...], 'oldest_started_at' => ts]
+$lock->summary();
+```
+
+---
+
+#### `ContourRole`, `ContourStatus`, `ContourRetryPolicy`, `ContourMaintenance`
+
+Общий слой контура (ADR-0016 §1/§10/§11/§13): роль сайта, машинные коды состояний, единые дефолты
+ретраев/таймаутов, maintenance-режим донора.
+
+```php
+use Art\LibTools\{ContourRole, ContourStatus, ContourRetryPolicy, ContourMaintenance};
+
+if ( ContourRole::is_donor() ) { /* донорские подсистемы */ }
+
+// Роль: константа SKL_CONTOUR_ROLE > опция (только local/development) > default 'satellite'
+$source = ContourRole::role_source(); // 'constant' | 'option' | 'default'
+
+// Дефолты политики ретраев (override фильтром skl_contour_retry_policy)
+$budget = ContourRetryPolicy::get( 'worker_budget' );      // 240
+$stale  = ContourRetryPolicy::get( 'stale_seconds' );      // 600
+
+// Коды состояний в durable-состояниях/логах/health
+$status = ContourStatus::PRODUCT_LOCK_BUSY;
+
+// Maintenance донора (TTL + heartbeat; константа SKL_CONTOUR_MAINTENANCE — аварийный рубильник)
+ContourMaintenance::enable( 'DDL backfill', 1800 );
+ContourMaintenance::heartbeat();
+ContourMaintenance::is_active();
+ContourMaintenance::details();
+ContourMaintenance::disable();
+```
+
+---
+
 #### `DbTable`
 
 Runtime-резолвер имён таблиц для переходного периода ADR-0004 (поплагинный роллаут). Читающий плагин передаёт
@@ -339,6 +412,32 @@ $hpos->boot();
 ---
 
 ## Changelog
+
+### 2.1.0 — 2026-12-30
+
+- `WordPress\ProductOpLock` (ADR-0016 §7): per-product lease-лок с fencing-токеном в общей таблице
+  `wp_skl__lock_product` (`product_id` PK, `holder`, `note`, `token`, `started_at`, `locked_until`;
+  TTL по умолчанию 120 с, минимум 30 с; опция схемы `art_lib_tools_product_lock_schema = 1`).
+  API: `try_acquire(product_id, …)` (`acquired`/`busy`/`error`, fail-closed при ошибке БД/DDL),
+  `renew()`, `assert()`, `release(product_id, holder, token)`, `release_if_token(token)`
+  (снимает все локи токена — victim+survivor), `status(product_id)`, `summary()` (агрегат для
+  health-сводки: число заблокированных товаров, держатели, старейшее ожидание). Гигиена:
+  строки, истёкшие дольше `PRUNE_AGE = 3600` с, вычищаются при `ensure_schema()`.
+- `ContourRole` (ADR-0016 §1): роль сайта `donor`/`satellite` из константы `SKL_CONTOUR_ROLE`;
+  фолбэк на опцию `skl_contour_role` — только в `local`/`development`; `role_source()` для doctor;
+  `is_donor()`/`is_satellite()`.
+- `ContourRetryPolicy` (ADR-0016 §13): единые дефолты контура — `stale_seconds=600`, `backoff=300`,
+  `max_attempts=5`, `worker_budget=240` (< claim AS 300), `http_timeout=30`, `watchdog_interval=300`;
+  override фильтром `skl_contour_retry_policy` (неизвестные ключи отбрасываются, значения >= 1).
+- `ContourStatus` (ADR-0016 §11): машинные коды состояний операций (`running/waiting_lock/
+  waiting_dependency/blocked/failed`) и причин (`catalog_busy`, `product_lock_busy`, `merge_lag`,
+  `maintenance`, `disk_low`, `repeated_timeout`, `db_unavailable`, `donor_circuit_open`, `conflict`,
+  `quota_exceeded`, …).
+- `ContourMaintenance` (ADR-0016 §10): maintenance-режим донора с TTL/heartbeat (опция
+  `skl_contour_maintenance`) и аварийной константой `SKL_CONTOUR_MAINTENANCE`; `enable/disable/
+  heartbeat/is_active/until/reason/details`; повторное включение не сбрасывает первую причину/`enabled_at`.
+- Тесты: `tests/WordPress/ProductOpLockTest.php`, `tests/ContourMaintenanceTest.php`,
+  `tests/ContourRetryPolicyTest.php`, `tests/ContourRoleTest.php`; `wpdb`-стаб дополнен `get_results`.
 
 ### 2.0.0 — 2026-12-28
 

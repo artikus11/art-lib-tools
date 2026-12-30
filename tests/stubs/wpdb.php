@@ -36,6 +36,11 @@ class wpdb {
 	 */
 	public $get_row_queue = [];
 
+	/**
+	 * @var array<int, list<array<string, mixed>>|null>
+	 */
+	public $get_results_queue = [];
+
 
 	public function prepare( $query, ...$args ) {
 
@@ -82,6 +87,16 @@ class wpdb {
 		}
 
 		return array_shift( $this->get_row_queue );
+	}
+
+
+	public function get_results( $query = null, $output = null ) {
+
+		if ( [] === $this->get_results_queue ) {
+			return [];
+		}
+
+		return array_shift( $this->get_results_queue );
 	}
 
 
