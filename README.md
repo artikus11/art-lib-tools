@@ -2,7 +2,7 @@
 
 Набор переиспользуемых PHP-хелперов и утилит для разработки под WordPress и WooCommerce.
 
-Пакет: `art/lib-tools` **2.1.0** (MIT). Неймспейс: `Art\LibTools\`.
+Пакет: `art/lib-tools` **2.2.0** (MIT). Неймспейс: `Art\LibTools\`.
 
 Требования: PHP 8.3+, WordPress 5.5+. Это библиотека, не плагин: хуки регистрируются только после явного вызова
 `boot()`.
@@ -50,6 +50,7 @@ art-lib-tools/
 │   └── WordPress/
 │       ├── CatalogLock.php          # Каталожный lease-лок с fencing-токеном (try_acquire/renew/assert/release/status)
 │       ├── ProductOpLock.php        # Per-product lease-лок с fencing-токеном (ADR-0016 §7)
+│       ├── ContourScheduleLock.php  # Lease-лок reconcile-тика расписаний (ADR-0016 §15)
 │       ├── LocalPlugins/
 │       │   └── PluginUpdateDisabler.php  # Отключение проверок обновлений для локальных/самописных плагинов
 │       └── WooCommerce/
@@ -349,6 +350,32 @@ ContourMaintenance::disable();
 
 ---
 
+#### `ContourScheduleLock`
+
+Lease-лок reconcile-тика расписаний (ADR-0016 §15): один лок на весь контур. Все изменения
+расписаний (`as_unschedule_all_actions`, создание/замена recurring-действий) — только под ним;
+TTL 120 с > бюджета reconcile; таблица `wp_skl__lock_schedule` (одна строка).
+
+```php
+use Art\LibTools\WordPress\ContourScheduleLock;
+
+$lock = new ContourScheduleLock();
+
+$result = $lock->try_acquire( 'sklpc_scheduler', 'reconcile tick' );
+
+if ( $result['acquired'] ) {
+    try {
+        // reconcile: собрать манифесты, сравнить с live, создать/отменить дубли
+    } finally {
+        $lock->release( 'sklpc_scheduler', $result['token'] );
+    }
+} elseif ( 'busy' === $result['status'] ) {
+    // кто-то уже делает reconcile: $result['busy']['holder'/'expires_in']
+}
+```
+
+---
+
 #### `DbTable`
 
 Runtime-резолвер имён таблиц для переходного периода ADR-0004 (поплагинный роллаут). Читающий плагин передаёт
@@ -412,6 +439,17 @@ $hpos->boot();
 ---
 
 ## Changelog
+
+### 2.2.0 — 2026-12-30
+
+- `WordPress\ContourScheduleLock` (ADR-0016 §15, G14): lease-лок reconcile-тика расписаний контура,
+  одна строка в таблице `wp_skl__lock_schedule` (`id` PK = 1; опция схемы
+  `art_lib_tools_schedule_lock_schema = 1`). API: `try_acquire(holder, note, ttl, token)`
+  (`acquired`/`busy`/`error`, fail-closed при ошибке БД/DDL), `renew()`, `assert(holder, token)`,
+  `release(holder, token)`, `release_if_token(token)`, `status()`, `last_error()`. TTL по умолчанию
+  120 с (> бюджета reconcile), минимум 30 с. Владение = пара (holder, token); истёкший TTL —
+  безопасный перехват (reconcile идемпотентен). Заменяет самодельные option-локи расписаний.
+- Тесты: `tests/WordPress/ContourScheduleLockTest.php`.
 
 ### 2.1.0 — 2026-12-30
 
