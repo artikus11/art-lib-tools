@@ -440,6 +440,15 @@ $hpos->boot();
 
 ## Changelog
 
+### Unreleased
+
+- `Text\SourceKeyNormalizer` (ADR-0014 §1, Task 1): детерминированный ключ источника товара —
+  `xf:<thread_id>` для allowlist-хостов с XenForo-путём `/threads/(slug.)?<id>/` (зеркала одного
+  треда дают один ключ), иначе `url:<sha1(canonical_url)>`. `canonical_url()`: нижний регистр
+  хоста, http/https эквивалентны (схема не меняет ключ), снятие `www.`/фрагмента/трекинг-query,
+  сортировка оставшихся параметров, снятие хвостового слэша. `content_fingerprint()`: HTML →
+  нормализованный текст → sha1. Класс WP-агностичный (чистый parse_url).
+
 ### 2.2.0 — 2026-12-30
 
 - `WordPress\ContourScheduleLock` (ADR-0016 §15, G14): lease-лок reconcile-тика расписаний контура,
