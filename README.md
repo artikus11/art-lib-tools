@@ -440,7 +440,7 @@ $hpos->boot();
 
 ## Changelog
 
-### Unreleased
+### 2.3.0 — 2026-12-31
 
 - `Text\SourceKeyNormalizer` (ADR-0014 §1, Task 1): детерминированный ключ источника товара —
   `xf:<thread_id>` для allowlist-хостов с XenForo-путём `/threads/(slug.)?<id>/` (зеркала одного
